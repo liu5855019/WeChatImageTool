@@ -13,6 +13,7 @@ import win32gui
 import win32con
 import win32clipboard
 import win32process
+import uiautomation as auto
 from PIL import Image, ImageGrab
 
 import config
@@ -305,19 +306,54 @@ class WeChatDownloader:
             pass
         return edit_hwnd[0]
 
-    def _read_dialog_filename(self, edit_hwnd, timeout=1.5):
-        """读取保存对话框里预填的文件名（微信会带消息时间），等待其就绪。"""
-        if not edit_hwnd:
+    def _read_dialog_filename(self, edit_hwnd, timeout=1.5, dialog_hwnd=None):
+        """读取保存对话框里预填的文件名（微信会带消息时间），等待其就绪。
+
+        现代 IFileDialog 的文件名 Edit 往往 GetWindowText 为空，需回退到 UIA
+        ValuePattern（aid=1001 / name 含“文件名”）。"""
+        def _read_once():
+            # 1) Win32 句柄直读
+            if edit_hwnd:
+                try:
+                    t = win32gui.GetWindowText(edit_hwnd).strip()
+                    if t:
+                        return t
+                except Exception:
+                    pass
+                # 2) 该句柄的 UIA ValuePattern
+                try:
+                    ctl = auto.ControlFromHandle(edit_hwnd)
+                    t = (ctl.GetValuePattern().Value or '').strip()
+                    if t:
+                        return t
+                except Exception:
+                    pass
+            # 3) 在对话框内按 aid/name 搜索文件名 Edit
+            if dialog_hwnd:
+                try:
+                    dlg = auto.ControlFromHandle(dialog_hwnd)
+                    for c, _depth in auto.WalkControl(dlg, maxDepth=12):
+                        if c.ControlTypeName != 'EditControl':
+                            continue
+                        aid = (c.AutomationId or '')
+                        nm = (c.Name or '')
+                        if aid == '1001' or '文件名' in nm or 'File name' in nm:
+                            try:
+                                t = (c.GetValuePattern().Value or '').strip()
+                                if t:
+                                    return t
+                            except Exception:
+                                pass
+                except Exception:
+                    pass
             return ''
+
         deadline = time.time() + timeout
         text = ''
         while time.time() < deadline:
             if self.stop_event.is_set():
                 return text
-            try:
-                text = win32gui.GetWindowText(edit_hwnd).strip()
-            except Exception:
-                text = ''
+            text = _read_once()
             if text:
                 return text
             time.sleep(0.1)
@@ -1016,7 +1052,7 @@ class WeChatDownloader:
                 # 过期/被清理的图片直接跳过，省掉 4 次 Ctrl+C 重试的等待。
                 # 检查不可靠时照常复制。
                 if self._image_unavailable(hwnd):
-                    self.log(f"第 {progress(i)} 张检测到图片已过期/被清理，跳过", "warning")
+                    self.log(f"{progress(i)} 检测到图片已过期/被清理，跳过", "warning")
                     skipped_expired += 1
                     ok = False  # 跳过复制，但仍走后面的边界检查 + 切图
                 else:
@@ -1029,13 +1065,13 @@ class WeChatDownloader:
                     note = f"，{info[1]}" if (self.naming.time and info) else ""
                     self.log(f"已保存 {os.path.basename(final)} ({progress(saved)}{note})", "success")
                 else:
-                    self.log(f"第 {progress(i)} 张多次重试仍失败，跳过并继续下一张", "error")
+                    self.log(f"{progress(i)} 多次重试仍失败，跳过并继续下一张", "error")
 
             else:
                 # ---------- Ctrl+S 模式（只保存图片，视频跳过） ----------
                 self.log(f"目标保存文件夹：{self.image_folder}", "info")
                 pyautogui.hotkey('ctrl', 's')
-                self.log(f"已发送 Ctrl+S（第 {progress(i)} 张）", "info")
+                self.log(f"已发送 Ctrl+S（{progress(i)}）", "info")
                 time.sleep(0.5)  # 给对话框一点弹出时间
 
                 saved_this = False
@@ -1047,7 +1083,7 @@ class WeChatDownloader:
                 # 1) 接管「另存为」对话框；先读预填文件名，判断类型并取消息时间
                 dialog_hwnd, edit_hwnd = self._find_save_dialog(timeout=4.0)
                 if dialog_hwnd:
-                    suggested = self._read_dialog_filename(edit_hwnd)
+                    suggested = self._read_dialog_filename(edit_hwnd, dialog_hwnd=dialog_hwnd)
                     ext = self._ext_from_filename(suggested)
                     if ext in VIDEO_EXTS:
                         # 视频不保存：取消对话框，切到下一张继续
@@ -1055,7 +1091,7 @@ class WeChatDownloader:
                         skipped_video += 1
                         skipped_video_this = True
                         self.log(
-                            f"第 {progress(i)} 张是视频（{ext}：{os.path.basename(suggested)}），"
+                            f"{progress(i)} 是视频（{ext}：{os.path.basename(suggested)}），"
                             f"Ctrl+S 模式只保存图片，跳过",
                             "warning",
                         )
@@ -1111,7 +1147,7 @@ class WeChatDownloader:
                 elif skipped_video_this:
                     pass  # 视频已跳过，继续下一张
                 else:
-                    self.log(f"第 {progress(i)} 张保存失败：微信未聚焦或默认保存目录不可访问，已停止", "error")
+                    self.log(f"{progress(i)} 保存失败：微信未聚焦或默认保存目录不可访问，已停止", "error")
                     break
 
             # 自动结束：导航按钮被禁用说明已到当前方向的边界，不再切图
