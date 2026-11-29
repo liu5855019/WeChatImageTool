@@ -25,6 +25,9 @@ from core.wechat_uia import (
     find_viewer_window, is_low_integrity,
 )
 
+# Ctrl+S 模式只保存图片：排除视频扩展名后的图片白名单
+IMAGE_ONLY_EXTS = tuple(e for e in IMAGE_EXTS if e not in VIDEO_EXTS)
+
 
 def list_visible_windows(exclude_hwnd=None):
     """返回 [(hwnd, title)]，仅含可见且有标题的顶层窗口，可排除工具自身"""
@@ -302,16 +305,69 @@ class WeChatDownloader:
             pass
         return edit_hwnd[0]
 
-    def _read_dialog_ext(self, edit_hwnd):
-        """读取当前对话框文件名，返回扩展名；读不到默认 .jpg（微信保存图片通常为 jpg）"""
+    def _read_dialog_filename(self, edit_hwnd, timeout=1.5):
+        """读取保存对话框里预填的文件名（微信会带消息时间），等待其就绪。"""
         if not edit_hwnd:
-            return '.jpg'
+            return ''
+        deadline = time.time() + timeout
+        text = ''
+        while time.time() < deadline:
+            if self.stop_event.is_set():
+                return text
+            try:
+                text = win32gui.GetWindowText(edit_hwnd).strip()
+            except Exception:
+                text = ''
+            if text:
+                return text
+            time.sleep(0.1)
+        return text
+
+    def _ext_from_filename(self, name, default='.jpg'):
+        """从文件名取扩展名；未知扩展名回退到 default。"""
+        ext = os.path.splitext(name or '')[1].lower()
+        if ext in IMAGE_EXTS or ext in VIDEO_EXTS:
+            return ext
+        return default
+
+    def _cancel_save_dialog(self, dialog_hwnd):
+        """取消保存对话框（Ctrl+S 模式遇到视频时使用），返回是否已关闭。"""
         try:
-            text = win32gui.GetWindowText(edit_hwnd).strip()
-            ext = os.path.splitext(text)[1].lower()
-            return ext if ext in IMAGE_EXTS else '.jpg'
+            pyautogui.press('escape')
         except Exception:
-            return '.jpg'
+            pass
+        if self._wait_window_close(dialog_hwnd, timeout=1.5):
+            return True
+
+        clicked = []
+
+        def child_cb(chwnd, _):
+            try:
+                cls = win32gui.GetClassName(chwnd)
+                txt = win32gui.GetWindowText(chwnd)
+            except Exception:
+                return True
+            if cls in ('Button', 'NetUIButton') and any(
+                    k in txt for k in ('取消', 'Cancel', 'cancel')):
+                try:
+                    win32gui.PostMessage(chwnd, win32con.BM_CLICK, 0, 0)
+                except Exception:
+                    pass
+                clicked.append(chwnd)
+            return True
+
+        try:
+            win32gui.EnumChildWindows(dialog_hwnd, child_cb, None)
+        except Exception:
+            pass
+        if clicked:
+            time.sleep(0.3)
+        if win32gui.IsWindow(dialog_hwnd):
+            try:
+                win32gui.PostMessage(dialog_hwnd, win32con.WM_CLOSE, 0, 0)
+            except Exception:
+                pass
+        return self._wait_window_close(dialog_hwnd, timeout=1.0)
 
     def _dismiss_error_dialog(self, parent_hwnd):
         """点掉微信保存对话框弹出的错误提示（如「文件名无效」），返回是否点掉。"""
@@ -380,7 +436,7 @@ class WeChatDownloader:
         return True
 
     def _navigate_dialog_to_folder(self, dialog_hwnd, folder):
-        """尝试把文件对话框的当前目录切到 folder。
+        r"""尝试把文件对话框的当前目录切到 folder。
 
         不用 pyautogui.typewrite（中文输入法下会把 \ 变成 、、数字错位），
         而是把路径写入剪贴板，Ctrl+L/Alt+D 聚焦地址栏后 Ctrl+V 粘贴回车。
@@ -469,11 +525,11 @@ class WeChatDownloader:
         return False
 
     def _find_saved_target(self, base):
-        """在目标文件夹里查找 base 命名（任意扩展名）已存在的图片，返回实际路径；找不到返回 None。
+        """在目标文件夹里查找 base 命名（任意图片扩展名）已存在的图片，返回实际路径；找不到返回 None。
         用于兼容『对话框实际保存的扩展名与预期不同』的情况。"""
         try:
             for f in os.listdir(self.image_folder):
-                if f.startswith(base) and os.path.splitext(f)[1].lower() in IMAGE_EXTS:
+                if f.startswith(base) and os.path.splitext(f)[1].lower() in IMAGE_ONLY_EXTS:
                     return os.path.join(self.image_folder, f)
         except Exception:
             pass
@@ -501,7 +557,7 @@ class WeChatDownloader:
                                    if time.time() - os.path.getmtime(os.path.join(dirpath, d)) <= 20]
                         for f in files:
                             ext = os.path.splitext(f)[1].lower()
-                            if ext not in IMAGE_EXTS:
+                            if ext not in IMAGE_ONLY_EXTS:
                                 continue
                             p = os.path.join(dirpath, f)
                             try:
@@ -785,11 +841,12 @@ class WeChatDownloader:
         else:
             self.log("未识别到会话 ID，无法反查消息时间，将用文件时间/月份推测", "warning")
 
-    def _media_time_info(self, target, source_path=None, copy_start=None, is_image=None):
+    def _media_time_info(self, target, source_path=None, copy_start=None, is_image=None,
+                         filename_time=None):
         """按证据链取目标的拍摄/消息时间，返回 ``(datetime, 来源, 是否推测)``。
 
-        只做解析，不改文件时间；证据链：EXIF 拍摄时间 > 微信消息时间 >
-        源文件时间 > 路径月份推测 > 当前时间。
+        只做解析，不改文件时间；证据链：EXIF 拍摄时间 > 保存对话框文件名时间 >
+        微信消息时间 > 源文件时间 > 路径月份推测 > 当前时间。
         """
         if not target or not os.path.exists(target):
             return None
@@ -812,8 +869,11 @@ class WeChatDownloader:
                         self.wechat_root, self.chat_id, month=None, after_ts=copy_start)
             dt, reason, guessed = media_time.resolve_media_time(
                 exif_path=exif_path, message_time=message_time,
-                source_path=source_path, fallback_path=source_path or target)
-            if reason == '微信消息时间':
+                source_path=source_path, fallback_path=source_path or target,
+                filename_time=filename_time)
+            if reason == '文件名时间':
+                reason = '文件名时间（保存对话框）'
+            elif reason == '微信消息时间':
                 reason = f"消息时间估算·{msg_detail}" if msg_detail else "消息时间估算"
             elif reason == '源文件时间':
                 reason = "微信落盘时间估算"
@@ -822,9 +882,11 @@ class WeChatDownloader:
             self.log(f"解析拍摄/消息时间失败：{e}", "warning")
             return None
 
-    def _stamp_media_time(self, target, source_path=None, copy_start=None, is_image=None):
+    def _stamp_media_time(self, target, source_path=None, copy_start=None, is_image=None,
+                          filename_time=None):
         """取时间并（按开关）写入文件；返回 ``(datetime, 来源, 是否推测)`` 供命名使用。"""
-        info = self._media_time_info(target, source_path, copy_start, is_image)
+        info = self._media_time_info(target, source_path, copy_start, is_image,
+                                     filename_time=filename_time)
         if info is None or not self.apply_media_time:
             return info
         dt, reason, _guessed = info
@@ -835,19 +897,22 @@ class WeChatDownloader:
         self.log("写入文件时间失败（文件可能被占用）", "warning")
         return info
 
-    def _finalize_saved(self, path, source_path=None, copy_start=None):
+    def _finalize_saved(self, path, source_path=None, copy_start=None, filename_time=None,
+                        origin_name=None):
         """给刚保存的文件写时间，并在「文件日期」方案下按时间重命名。
 
         返回 ``(最终路径, 时间信息, 是否重命名)``；时间信息为
         ``(datetime, 来源, 是否推测)`` 或 None。时间方案必须先落盘再取名
         （保存对话框/剪贴板阶段还拿不到时间），因此这里做一次重命名；重名时
-        依次加 ``_2``、``_3`` 避免覆盖。
+        依次加 ``_2``、``_3`` 避免覆盖。``origin_name`` 用于日志里显示
+        「从哪个名字改过来」（Ctrl+S 模式传微信建议的文件名）。
         """
         if not path or not os.path.exists(path):
             return path, None, False
         if not (self.apply_media_time or self.naming.time):
             return path, None, False
-        info = self._stamp_media_time(path, source_path, copy_start)
+        info = self._stamp_media_time(path, source_path, copy_start,
+                                      filename_time=filename_time)
         if not self.naming.time:
             return path, info, False
         if info:
@@ -860,14 +925,16 @@ class WeChatDownloader:
         final = unique_path(self.image_folder, base, ext)
         if os.path.abspath(final) == os.path.abspath(path):
             return path, info, False
+        old_name = os.path.basename(origin_name) if origin_name else os.path.basename(path)
         try:
             file_ops.ensure_writable(path)
             os.rename(path, final)
             file_ops.ensure_writable(final)
         except OSError as e:
-            self.log(f"按时间重命名失败：{os.path.basename(path)} -> "
+            self.log(f"按时间重命名失败：{old_name} -> "
                      f"{os.path.basename(final)}（{e}）", "warning")
             return path, info, False
+        self.log(f"重命名：{old_name} -> {os.path.basename(final)}", "info")
         return final, info, True
 
     def run(self):
@@ -914,6 +981,7 @@ class WeChatDownloader:
 
         saved = 0
         skipped_expired = 0  # 因过期提示/按钮禁用而提前跳过的疑似过期图数量
+        skipped_video = 0    # Ctrl+S 模式下跳过的视频数量（该模式只保存图片）
         # count<=0 表示不限数量，一直下载到当前方向的边界（第一张/最后一张）
         unlimited = self.count <= 0
 
@@ -964,34 +1032,54 @@ class WeChatDownloader:
                     self.log(f"第 {progress(i)} 张多次重试仍失败，跳过并继续下一张", "error")
 
             else:
-                # ---------- Ctrl+S 模式 ----------
+                # ---------- Ctrl+S 模式（只保存图片，视频跳过） ----------
                 self.log(f"目标保存文件夹：{self.image_folder}", "info")
                 pyautogui.hotkey('ctrl', 's')
                 self.log(f"已发送 Ctrl+S（第 {progress(i)} 张）", "info")
                 time.sleep(0.5)  # 给对话框一点弹出时间
 
                 saved_this = False
+                skipped_video_this = False
+                filename_time = None
+                suggested = ''
                 how = ''
 
-                # 1) 尝试接管「另存为」对话框，把完整目标路径写进去并用 Alt+S 提交
+                # 1) 接管「另存为」对话框；先读预填文件名，判断类型并取消息时间
                 dialog_hwnd, edit_hwnd = self._find_save_dialog(timeout=4.0)
                 if dialog_hwnd:
-                    ext = '.jpg'
-                    try:
-                        if edit_hwnd:
-                            ext = self._read_dialog_ext(edit_hwnd)
-                    except Exception:
-                        pass
-                    target = os.path.join(self.image_folder, f"{base}{ext}")
-                    file_ops.ensure_writable(target)
-                    self._fill_save_dialog(dialog_hwnd, target)
-                    self._wait_window_close(dialog_hwnd, timeout=6.0)
-                    time.sleep(0.5)
-                    # 优先精确匹配，其次按编号前缀查找（兼容扩展名差异）
-                    real = target if os.path.exists(target) else self._find_saved_target(base)
-                    if real and os.path.exists(real):
-                        saved_this = True
-                        how = '对话框保存'
+                    suggested = self._read_dialog_filename(edit_hwnd)
+                    ext = self._ext_from_filename(suggested)
+                    if ext in VIDEO_EXTS:
+                        # 视频不保存：取消对话框，切到下一张继续
+                        self._cancel_save_dialog(dialog_hwnd)
+                        skipped_video += 1
+                        skipped_video_this = True
+                        self.log(
+                            f"第 {progress(i)} 张是视频（{ext}：{os.path.basename(suggested)}），"
+                            f"Ctrl+S 模式只保存图片，跳过",
+                            "warning",
+                        )
+                    else:
+                        filename_time = media_time.time_from_filename(suggested)
+                        if filename_time:
+                            self.log(
+                                f"从保存对话框文件名识别时间：{filename_time:%Y-%m-%d %H:%M:%S}"
+                                f"（{os.path.basename(suggested)}）",
+                                "info",
+                            )
+                        else:
+                            self.log(f"保存对话框建议文件名：{os.path.basename(suggested) or '（空）'}",
+                                     "info")
+                        target = os.path.join(self.image_folder, f"{base}{ext}")
+                        file_ops.ensure_writable(target)
+                        self._fill_save_dialog(dialog_hwnd, target)
+                        self._wait_window_close(dialog_hwnd, timeout=6.0)
+                        time.sleep(0.5)
+                        # 优先精确匹配，其次按编号前缀查找（兼容扩展名差异）
+                        real = target if os.path.exists(target) else self._find_saved_target(base)
+                        if real and os.path.exists(real):
+                            saved_this = True
+                            how = '对话框保存'
                 else:
                     # 2) 找不到对话框：可能检测失败但对话框实际存在，直接 Alt+S 提交
                     #    不盲填完整路径，避免触发「文件名无效」错误。
@@ -1005,8 +1093,8 @@ class WeChatDownloader:
                         saved_this = True
                         how = 'Alt+S 提交'
 
-                # 3) 主流程仍失败：递归扫描微信默认保存目录里最新修改的图，搬到你设的文件夹
-                if not saved_this:
+                # 3) 主流程仍失败：递归扫描微信默认保存目录里最新修改的图片，搬到你设的文件夹
+                if not saved_this and not skipped_video_this:
                     real = self._rescue_via_monitor(base, timeout=8.0)
                     if real and os.path.exists(real):
                         saved_this = True
@@ -1014,10 +1102,14 @@ class WeChatDownloader:
 
                 if saved_this:
                     saved += 1
-                    final, info, _renamed = self._finalize_saved(real, None, copy_start)
+                    final, info, _renamed = self._finalize_saved(
+                        real, None, copy_start, filename_time=filename_time,
+                        origin_name=suggested or None)
                     note = f"，{info[1]}" if (self.naming.time and info) else ""
                     self.log(f"已保存 {os.path.basename(final)} ({progress(saved)}{note})"
                              f" -> {self.image_folder}{f'（{how}）' if how else ''}", "success")
+                elif skipped_video_this:
+                    pass  # 视频已跳过，继续下一张
                 else:
                     self.log(f"第 {progress(i)} 张保存失败：微信未聚焦或默认保存目录不可访问，已停止", "error")
                     break
@@ -1042,4 +1134,6 @@ class WeChatDownloader:
         summary = f"下载完成，共保存 {saved} 张图片到 {self.image_folder}"
         if skipped_expired:
             summary += f"（另有 {skipped_expired} 张疑似过期被跳过）"
+        if skipped_video:
+            summary += f"（另有 {skipped_video} 个视频已跳过）"
         self.log(summary, "success")

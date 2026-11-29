@@ -321,19 +321,76 @@ def guess_from_path(path):
         return None
 
 
+# 微信「另存为」对话框预填的文件名里的时间，常见格式：
+#   微信图片_20260112175602_6_2.jpg
+#   WeChat_20240204095758.mp4
+#   mmexport1699999999999.jpg
+_FILENAME_TIME_RES = (
+    # 紧凑 14 位：YYYYMMDDHHMMSS
+    re.compile(
+        r'(?<!\d)(20\d{2})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])'
+        r'([01]\d|2[0-3])([0-5]\d)([0-5]\d)(?!\d)'
+    ),
+    # 带分隔符：2026-01-12 17-56-02 / 2026_01_12_17_56_02
+    re.compile(
+        r'(?<!\d)(20\d{2})[-_/](0[1-9]|1[0-2])[-_/](0[1-9]|[12]\d|3[01])'
+        r'[ _T-]+([01]\d|2[0-3])[-_:.]([0-5]\d)[-_:.]([0-5]\d)(?!\d)'
+    ),
+)
+# Unix 时间戳：10 位秒 或 13 位毫秒（仅认 mmexport 前缀，避免把普通数字误判成日期）
+_UNIX_TS_RE = re.compile(r'mmexport[_-]?(?P<ts>1\d{12}|1\d{9})(?!\d)', re.IGNORECASE)
+
+
+def time_from_filename(name, now=None):
+    """从微信保存对话框预填的文件名推测消息时间；解析失败返回 None。
+
+    微信 4.x 按 Ctrl+S 时，对话框里会预填 ``微信图片_20260112175602_6_2.jpg``
+    这类名字，其中 14 位数字就是消息时间；也有 ``mmexport1699999999999.jpg``
+    这种 Unix 毫秒时间戳。只做保守解析，年份超出合理范围一律放弃。
+    """
+    if not name:
+        return None
+    base = os.path.basename(name)
+    now = now or datetime.now()
+    for pat in _FILENAME_TIME_RES:
+        for m in pat.finditer(base):
+            try:
+                dt = datetime(
+                    int(m.group(1)), int(m.group(2)), int(m.group(3)),
+                    int(m.group(4)), int(m.group(5)), int(m.group(6)),
+                )
+            except ValueError:
+                continue
+            if 2000 <= dt.year <= now.year + 1:
+                return dt
+    for m in _UNIX_TS_RE.finditer(base):
+        raw = m.group('ts')
+        ts = int(raw) / (1000.0 if len(raw) == 13 else 1.0)
+        try:
+            dt = datetime.fromtimestamp(ts)
+        except (OverflowError, OSError, ValueError):
+            continue
+        if 2000 <= dt.year <= now.year + 1:
+            return dt
+    return None
+
+
 def resolve_media_time(exif_path=None, message_time=None, source_path=None,
-                       fallback_path=None, now=None):
+                       fallback_path=None, now=None, filename_time=None):
     """按证据链挑选时间，返回 ``(datetime, 来源说明, 是否推测)``。
 
-    优先级：EXIF 拍摄时间 > 微信消息时间 > 源文件时间 > 路径月份推测 > 当前时间。
+    优先级：EXIF 拍摄时间 > 保存对话框文件名时间 > 微信消息时间 >
+    源文件时间 > 路径月份推测 > 当前时间。
 
-    ``是否推测``：只有 EXIF 拍摄时间是真实时间；消息时间、落盘时间、月份推测
-    与下载时间兜底都属于推测，命名时需加 ``_dst`` 后缀区分。
+    ``是否推测``：只有 EXIF 拍摄时间是真实时间；文件名时间、消息时间、落盘
+    时间、月份推测与下载时间兜底都属于推测，命名时需加 ``_dst`` 后缀区分。
     """
     if exif_path:
         t = exif_datetime(exif_path)
         if t:
             return t, 'EXIF 拍摄时间', False
+    if _valid(filename_time):
+        return filename_time, '文件名时间', True
     if _valid(message_time):
         return message_time, '微信消息时间', True
     if source_path and not is_transient_source(source_path):
