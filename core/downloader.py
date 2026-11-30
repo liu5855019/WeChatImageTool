@@ -70,7 +70,8 @@ class WeChatDownloader:
     def __init__(self, image_folder, count, wechat_save_src=None,
                  direction='向右', naming=None, start_index=1001, log_cb=None, stop_event=None,
                  selected_hwnd=None, mode='ctrl_s', use_chat_folder=True,
-                 download_original_video=True, apply_media_time=True):
+                 download_original_video=True, apply_media_time=True,
+                 chat_name_hint=''):
         self.image_folder = image_folder
         self.base_image_folder = image_folder
         self.count = count
@@ -89,6 +90,7 @@ class WeChatDownloader:
         self.use_chat_folder = use_chat_folder  # 是否按微信会话名建子文件夹
         self.download_original_video = download_original_video  # 视频优先下载原文件
         self.apply_media_time = apply_media_time  # 下载后写入拍摄/消息时间
+        self.chat_name_hint = (chat_name_hint or '').strip()  # GUI 手动/识别出的会话名
         self._last_time = None  # 上一张写入的时间，用于日志
         self.chat_id = ''       # 当前会话 ID（用于定位 .dat 反查消息时间）
         self.wechat_root = None  # 微信账号根目录（Ctrl+S 模式定位 .dat 用）
@@ -489,7 +491,7 @@ class WeChatDownloader:
             time.sleep(0.15)
             if self._paste_text(folder):
                 pyautogui.press('return')
-                self.log(f"已尝试切换目录 -> {folder}", "info")
+                self.log(f"已切换保存目录：{folder}", "info")
                 time.sleep(0.7)
             # 清掉可能弹出的「找不到路径」之类的错误提示
             self._dismiss_error_dialog(dialog_hwnd)
@@ -537,7 +539,6 @@ class WeChatDownloader:
         else:
             self._paste_text(filename)
 
-        self.log(f"已填写文件名：{filename}，目录：{folder}", "info")
         time.sleep(0.2)
 
         # 3) 提交保存：优先 Alt+S，对话框仍开着则回车兜底
@@ -780,50 +781,52 @@ class WeChatDownloader:
         return False, None, None
 
     def _apply_chat_folder(self, hwnd):
-        """读取当前微信会话名，把保存目录切到同名子文件夹。
+        """把保存目录切到会话子文件夹。
 
-        识别失败时保持原目录不变，不影响下载主流程。
+        优先使用 GUI 传入的会话名（WeChat 4.2 UIA 失效时用户可手填）；
+        否则尝试从微信 UIA 自动识别。识别失败时保持原目录不变。
         返回最终用于置顶/聚焦的窗口句柄（可能自动纠正为查看器窗口）。
         """
-        if not hwnd:
-            self.log("没有捕获到微信窗口，无法识别会话，图片保存到原目录", "warning")
-            return hwnd
-        try:
-            info = get_chat_info(hwnd)
-        except Exception as e:
-            self.log(f"识别微信会话失败：{e}，图片保存到原目录", "warning")
-            return hwnd
+        info = None
+        if hwnd:
+            try:
+                info = get_chat_info(hwnd)
+            except Exception as e:
+                self.log(f"识别微信会话失败：{e}", "warning")
 
-        if not info:
-            self.log("未识别到微信图片查看器会话，图片保存到原目录", "warning")
-            if is_low_integrity():
+        if info:
+            viewer_hwnd = info.get('viewer_hwnd')
+            if viewer_hwnd and viewer_hwnd != hwnd:
+                try:
+                    title = win32gui.GetWindowText(viewer_hwnd)
+                except Exception:
+                    title = '图片和视频'
+                self.log(f"已自动定位到微信查看器窗口：{title}", "input")
+                hwnd = viewer_hwnd
+                self.active_hwnd = hwnd
+            chat_id = info.get('chat_id') or ''
+            if chat_id:
+                self.chat_id = chat_id
+
+        name = self.chat_name_hint or ((info.get('name') or '').strip() if info else '')
+        if not name:
+            if not hwnd:
+                self.log("没有捕获到微信窗口，也未填写会话名，图片保存到原目录", "warning")
+            elif not info:
+                self.log("未识别到微信图片查看器会话，图片保存到原目录", "warning")
+                if is_low_integrity():
+                    self.log(
+                        "原因：工具以受限（低完整性）方式运行，Windows 禁止读取微信界面；"
+                        "请用普通方式启动（资源管理器双击 exe 或普通命令行）后再试。",
+                        "warning",
+                    )
+            else:
+                kind = '群聊' if info.get('is_group') else '联系人'
                 self.log(
-                    "原因：工具以受限（低完整性）方式运行，Windows 禁止读取微信界面；"
-                    "请用普通方式启动（资源管理器双击 exe 或普通命令行）后再试。",
+                    f"已识别会话 ID（{kind}）：{self.chat_id}，但未捕获到名称；"
+                    "可在「会话名」里手动填写后再下载。图片先保存到原目录",
                     "warning",
                 )
-            return hwnd
-
-        viewer_hwnd = info.get('viewer_hwnd')
-        if viewer_hwnd and viewer_hwnd != hwnd:
-            try:
-                title = win32gui.GetWindowText(viewer_hwnd)
-            except Exception:
-                title = '图片和视频'
-            self.log(f"已自动定位到微信查看器窗口：{title}", "input")
-            hwnd = viewer_hwnd
-            self.active_hwnd = hwnd
-
-        name = (info.get('name') or '').strip()
-        chat_id = info.get('chat_id') or ''
-        self.chat_id = chat_id or self.chat_id
-        kind = '群聊' if info.get('is_group') else '联系人'
-        if not name:
-            self.log(
-                f"已识别会话 ID（{kind}）：{chat_id}，但未捕获到名称；"
-                "请重新打开该图片查看器后再下载，以便记录群名。图片先保存到原目录",
-                "warning",
-            )
             return hwnd
 
         safe = sanitize_folder_name(name)
@@ -842,9 +845,9 @@ class WeChatDownloader:
             return hwnd
 
         self.chat_name = name
-        self.chat_id = chat_id or self.chat_id
         self.image_folder = target
-        self.log(f"已识别会话：{name}（{kind}），保存到子文件夹「{safe}」", "input")
+        source = "手动指定会话名" if self.chat_name_hint else "自动识别会话"
+        self.log(f"已{source}：{name}，保存到子文件夹「{safe}」", "input")
         return hwnd
 
     def _media_time_context(self, hwnd):
@@ -928,7 +931,6 @@ class WeChatDownloader:
         dt, reason, _guessed = info
         if media_time.apply_file_time(target, dt):
             self._last_time = dt
-            self.log(f"已写入时间：{dt:%Y-%m-%d %H:%M:%S}（{reason}）", "input")
             return info
         self.log("写入文件时间失败（文件可能被占用）", "warning")
         return info
@@ -1018,6 +1020,8 @@ class WeChatDownloader:
         saved = 0
         skipped_expired = 0  # 因过期提示/按钮禁用而提前跳过的疑似过期图数量
         skipped_video = 0    # Ctrl+S 模式下跳过的视频数量（该模式只保存图片）
+        last_suggested = ''  # Ctrl+S 模式：上一张建议文件名，用于判断到头
+        same_suggested_count = 0
         # count<=0 表示不限数量，一直下载到当前方向的边界（第一张/最后一张）
         unlimited = self.count <= 0
 
@@ -1069,7 +1073,6 @@ class WeChatDownloader:
 
             else:
                 # ---------- Ctrl+S 模式（只保存图片，视频跳过） ----------
-                self.log(f"目标保存文件夹：{self.image_folder}", "info")
                 pyautogui.hotkey('ctrl', 's')
                 self.log(f"已发送 Ctrl+S（{progress(i)}）", "info")
                 time.sleep(0.5)  # 给对话框一点弹出时间
@@ -1084,6 +1087,21 @@ class WeChatDownloader:
                 dialog_hwnd, edit_hwnd = self._find_save_dialog(timeout=4.0)
                 if dialog_hwnd:
                     suggested = self._read_dialog_filename(edit_hwnd, dialog_hwnd=dialog_hwnd)
+                    norm_suggested = os.path.basename(suggested or '').strip().lower()
+                    if norm_suggested:
+                        if norm_suggested == last_suggested:
+                            same_suggested_count += 1
+                        else:
+                            last_suggested = norm_suggested
+                            same_suggested_count = 1
+                        if same_suggested_count >= 3:
+                            self._cancel_save_dialog(dialog_hwnd)
+                            self.log(
+                                f"连续 {same_suggested_count} 次识别到同一建议文件名"
+                                f"（{os.path.basename(suggested)}），判定已到末尾，停止",
+                                "warning",
+                            )
+                            break
                     ext = self._ext_from_filename(suggested)
                     if ext in VIDEO_EXTS:
                         # 视频不保存：取消对话框，切到下一张继续
@@ -1106,6 +1124,12 @@ class WeChatDownloader:
                         else:
                             self.log(f"保存对话框建议文件名：{os.path.basename(suggested) or '（空）'}",
                                      "info")
+                        if self.naming.time and filename_time:
+                            base = self.naming.format(self.seq, when=filename_time, guessed=True)
+                        elif self.naming.time:
+                            base = f"_tmp{self.seq:06d}_{int(time.time() * 1000) % 100000:05d}"
+                        else:
+                            base = self.naming.format(self.seq)
                         target = os.path.join(self.image_folder, f"{base}{ext}")
                         file_ops.ensure_writable(target)
                         self._fill_save_dialog(dialog_hwnd, target)

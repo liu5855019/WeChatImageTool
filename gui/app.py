@@ -353,7 +353,8 @@ class WeiXinImageToolGUI:
             log_cb=self._log, stop_event=self.stop_event, selected_hwnd=self.selected_hwnd,
             mode=dl_mode, use_chat_folder=self.var_chat_folder.get(),
             download_original_video=self.var_original_video.get(),
-            apply_media_time=self.var_media_time.get()
+            apply_media_time=self.var_media_time.get(),
+            chat_name_hint=self.var_chat_name.get()
         )
         self.worker = threading.Thread(target=self._run_download, args=(downloader,), daemon=True)
         self.worker.start()
