@@ -1022,6 +1022,7 @@ class WeChatDownloader:
         skipped_expired = 0  # 因过期提示/按钮禁用而提前跳过的疑似过期图数量
         skipped_video = 0    # Ctrl+S 模式下跳过的视频数量（该模式只保存图片）
         skipped_no_dialog = 0  # Ctrl+S 模式：弹框找不到，疑似当前项过期/不可保存
+        consecutive_no_dialog = 0  # 连续找不到弹框次数；达到阈值认为已到末尾
         last_suggested = ''  # Ctrl+S 模式：上一张建议文件名，用于判断到头
         same_suggested_count = 0
         # count<=0 表示不限数量，一直下载到当前方向的边界（第一张/最后一张）
@@ -1100,6 +1101,7 @@ class WeChatDownloader:
                     time.sleep(0.5)
                     dialog_hwnd, edit_hwnd = self._find_save_dialog(timeout=2.5)
                 if dialog_hwnd:
+                    consecutive_no_dialog = 0
                     suggested = self._read_dialog_filename(edit_hwnd, dialog_hwnd=dialog_hwnd)
                     norm_suggested = os.path.basename(suggested or '').strip().lower()
                     if norm_suggested:
@@ -1159,15 +1161,23 @@ class WeChatDownloader:
                     # 2) 仍未找到：疑似当前项已过期/不可保存，点掉可能的错误提示后跳到下一张
                     if self.stop_event.is_set():
                         self.log("下载已停止", "warning")
-                    else:
-                        skipped_no_dialog_this = True
-                        skipped_no_dialog += 1
-                        self._dismiss_error_dialog(hwnd)
+                        break
+                    skipped_no_dialog_this = True
+                    skipped_no_dialog += 1
+                    consecutive_no_dialog += 1
+                    self._dismiss_error_dialog(hwnd)
+                    self.log(
+                        f"{progress(i)} 未找到保存对话框，疑似当前项已过期/不可保存，"
+                        f"跳过并尝试下一张",
+                        "warning",
+                    )
+                    if consecutive_no_dialog >= 10:
                         self.log(
-                            f"{progress(i)} 未找到保存对话框，疑似当前项已过期/不可保存，"
-                            f"跳过并尝试下一张",
+                            f"连续 {consecutive_no_dialog} 次未找到保存对话框，"
+                            f"疑似已到最后一张或无法继续，自动结束",
                             "warning",
                         )
+                        break
 
                 # 3) 主流程仍失败：递归扫描微信默认保存目录里最新修改的图片，搬到你设的文件夹
                 if not saved_this and not skipped_video_this and not skipped_no_dialog_this:
