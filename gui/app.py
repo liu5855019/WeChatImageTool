@@ -38,7 +38,7 @@ class WeiXinImageToolGUI:
         # 变量
         self.var_img_folder = tk.StringVar(value=config.DEFAULTS['image_folder'])
         self.var_count = tk.StringVar(value=str(config.DEFAULTS['download_count']))
-        self.var_dl_mode = tk.StringVar(value='剪贴板复制')  # '剪贴板复制' | 'Ctrl+S 接管对话框'
+        self.var_dl_mode = tk.StringVar(value='Ctrl+S 接管对话框')  # '剪贴板复制' | 'Ctrl+S 接管对话框'
         self.var_direction = tk.StringVar(value=config.DEFAULTS['nav_direction'])  # 向右 / 向左
         self.var_naming_preset = tk.StringVar(value=config.DEFAULTS.get('naming_preset', '文件日期'))
         self.var_name_prefix = tk.StringVar(value='')
@@ -249,7 +249,7 @@ class WeiXinImageToolGUI:
             text="提示：先把微信主窗口切到图片所属的聊天 → 点「选择微信窗口」选中查看器，"
                  "「会话名」会按当前聊天自动填入；不对就切到正确聊天再点「重新识别」，"
                  "也可直接修改（仅本次运行有效），清空则保存到原目录。再点「开始下载」，"
-                 "3 秒倒计时内点击微信窗口使其置顶。推荐「剪贴板复制」模式。",
+                 "3 秒倒计时内点击微信窗口使其置顶。默认「Ctrl+S 接管对话框」模式，只保存图片。",
             font=ctk.CTkFont(size=11), text_color="#9CA3AF", anchor="w", justify="left",
             wraplength=620).pack(anchor="w", pady=(2, 0))
         card_dl.pack(fill="x", pady=(0, 10))
@@ -346,7 +346,7 @@ class WeiXinImageToolGUI:
         else:
             self._log("未选择窗口，将自动捕获前台窗口（请确保微信已置顶）", "warning")
 
-        dl_mode = MODE_MAP.get(self.var_dl_mode.get(), 'clipboard')
+        dl_mode = MODE_MAP.get(self.var_dl_mode.get(), 'ctrl_s')
         downloader = WeChatDownloader(
             image_folder=folder, count=count, wechat_save_src=config.DEFAULTS['wechat_save_src'],
             direction=self.var_direction.get(), naming=naming,

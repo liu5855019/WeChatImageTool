@@ -936,14 +936,15 @@ class WeChatDownloader:
         return info
 
     def _finalize_saved(self, path, source_path=None, copy_start=None, filename_time=None,
-                        origin_name=None):
-        """给刚保存的文件写时间，并在「文件日期」方案下按时间重命名。
+                        origin_name=None, pre_named=False):
+        """给刚保存的文件写时间，并在需要时按时间重命名。
 
         返回 ``(最终路径, 时间信息, 是否重命名)``；时间信息为
-        ``(datetime, 来源, 是否推测)`` 或 None。时间方案必须先落盘再取名
+        ``(datetime, 来源, 是否推测)`` 或 None。时间方案通常先落盘再取名
         （保存对话框/剪贴板阶段还拿不到时间），因此这里做一次重命名；重名时
-        依次加 ``_2``、``_3`` 避免覆盖。``origin_name`` 用于日志里显示
-        「从哪个名字改过来」（Ctrl+S 模式传微信建议的文件名）。
+        依次加 ``_2``、``_3`` 避免覆盖。Ctrl+S 若已从建议文件名解析出时间，
+        保存前就用 ``unique_path`` 取好了最终名，此时传 ``pre_named=True``，
+        这里只写时间、不再二次重命名。``origin_name`` 用于日志显示来源名。
         """
         if not path or not os.path.exists(path):
             return path, None, False
@@ -951,7 +952,7 @@ class WeChatDownloader:
             return path, None, False
         info = self._stamp_media_time(path, source_path, copy_start,
                                       filename_time=filename_time)
-        if not self.naming.time:
+        if pre_named or not self.naming.time:
             return path, info, False
         if info:
             dt, _reason, guessed = info
@@ -1020,6 +1021,7 @@ class WeChatDownloader:
         saved = 0
         skipped_expired = 0  # 因过期提示/按钮禁用而提前跳过的疑似过期图数量
         skipped_video = 0    # Ctrl+S 模式下跳过的视频数量（该模式只保存图片）
+        skipped_no_dialog = 0  # Ctrl+S 模式：弹框找不到，疑似当前项过期/不可保存
         last_suggested = ''  # Ctrl+S 模式：上一张建议文件名，用于判断到头
         same_suggested_count = 0
         # count<=0 表示不限数量，一直下载到当前方向的边界（第一张/最后一张）
@@ -1079,12 +1081,24 @@ class WeChatDownloader:
 
                 saved_this = False
                 skipped_video_this = False
+                skipped_no_dialog_this = False
                 filename_time = None
                 suggested = ''
+                pre_named = False
                 how = ''
 
                 # 1) 接管「另存为」对话框；先读预填文件名，判断类型并取消息时间
                 dialog_hwnd, edit_hwnd = self._find_save_dialog(timeout=4.0)
+                if not dialog_hwnd and not self.stop_event.is_set():
+                    self.log("未找到保存对话框，重新聚焦微信窗口后再试一次…", "warning")
+                    self._ensure_focus(hwnd)
+                    self._human_pause(self.DELAY_AFTER_FOCUS)
+                    try:
+                        pyautogui.hotkey('ctrl', 's')
+                    except Exception:
+                        pass
+                    time.sleep(0.5)
+                    dialog_hwnd, edit_hwnd = self._find_save_dialog(timeout=2.5)
                 if dialog_hwnd:
                     suggested = self._read_dialog_filename(edit_hwnd, dialog_hwnd=dialog_hwnd)
                     norm_suggested = os.path.basename(suggested or '').strip().lower()
@@ -1126,11 +1140,12 @@ class WeChatDownloader:
                                      "info")
                         if self.naming.time and filename_time:
                             base = self.naming.format(self.seq, when=filename_time, guessed=True)
+                            pre_named = True
                         elif self.naming.time:
                             base = f"_tmp{self.seq:06d}_{int(time.time() * 1000) % 100000:05d}"
                         else:
                             base = self.naming.format(self.seq)
-                        target = os.path.join(self.image_folder, f"{base}{ext}")
+                        target = unique_path(self.image_folder, base, ext)
                         file_ops.ensure_writable(target)
                         self._fill_save_dialog(dialog_hwnd, target)
                         self._wait_window_close(dialog_hwnd, timeout=6.0)
@@ -1141,20 +1156,21 @@ class WeChatDownloader:
                             saved_this = True
                             how = '对话框保存'
                 else:
-                    # 2) 找不到对话框：可能检测失败但对话框实际存在，直接 Alt+S 提交
-                    #    不盲填完整路径，避免触发「文件名无效」错误。
-                    self.log("未找到保存对话框，直接 Alt+S 提交当前对话框…", "warning")
-                    pyautogui.hotkey('alt', 's')
-                    time.sleep(0.5)
-                    pyautogui.press('return')
-                    time.sleep(1.0)
-                    real = self._find_saved_target(base)
-                    if real and os.path.exists(real):
-                        saved_this = True
-                        how = 'Alt+S 提交'
+                    # 2) 仍未找到：疑似当前项已过期/不可保存，点掉可能的错误提示后跳到下一张
+                    if self.stop_event.is_set():
+                        self.log("下载已停止", "warning")
+                    else:
+                        skipped_no_dialog_this = True
+                        skipped_no_dialog += 1
+                        self._dismiss_error_dialog(hwnd)
+                        self.log(
+                            f"{progress(i)} 未找到保存对话框，疑似当前项已过期/不可保存，"
+                            f"跳过并尝试下一张",
+                            "warning",
+                        )
 
                 # 3) 主流程仍失败：递归扫描微信默认保存目录里最新修改的图片，搬到你设的文件夹
-                if not saved_this and not skipped_video_this:
+                if not saved_this and not skipped_video_this and not skipped_no_dialog_this:
                     real = self._rescue_via_monitor(base, timeout=8.0)
                     if real and os.path.exists(real):
                         saved_this = True
@@ -1164,12 +1180,16 @@ class WeChatDownloader:
                     saved += 1
                     final, info, _renamed = self._finalize_saved(
                         real, None, copy_start, filename_time=filename_time,
-                        origin_name=suggested or None)
+                        origin_name=suggested or None, pre_named=pre_named)
+                    suggested_name = os.path.basename(suggested) if suggested else ''
+                    if (not _renamed and suggested_name
+                            and os.path.basename(final).lower() != suggested_name.lower()):
+                        self.log(f"重命名：{suggested_name} -> {os.path.basename(final)}", "info")
                     note = f"，{info[1]}" if (self.naming.time and info) else ""
                     self.log(f"已保存 {os.path.basename(final)} ({progress(saved)}{note})"
                              f" -> {self.image_folder}{f'（{how}）' if how else ''}", "success")
-                elif skipped_video_this:
-                    pass  # 视频已跳过，继续下一张
+                elif skipped_video_this or skipped_no_dialog_this:
+                    pass  # 视频/不可保存的项已跳过，继续下一张
                 else:
                     self.log(f"{progress(i)} 保存失败：微信未聚焦或默认保存目录不可访问，已停止", "error")
                     break
@@ -1186,6 +1206,9 @@ class WeChatDownloader:
             except Exception:
                 pass
 
+            if self.stop_event.is_set():
+                break
+
             # 切到下一张，随机等待渲染，偶尔发呆
             pyautogui.press(self.next_key)
             self._human_pause(self.DELAY_AFTER_NAV)
@@ -1196,4 +1219,6 @@ class WeChatDownloader:
             summary += f"（另有 {skipped_expired} 张疑似过期被跳过）"
         if skipped_video:
             summary += f"（另有 {skipped_video} 个视频已跳过）"
+        if skipped_no_dialog:
+            summary += f"（另有 {skipped_no_dialog} 张未找到保存对话框已跳过）"
         self.log(summary, "success")
